@@ -1,131 +1,151 @@
+"""
+One-time script to build FAISS index from CUAD dataset + our own reference templates.
+Run this once before starting the app:
+Run this once before starting the app:
+    python build_cuad_index.py
+
+CUAD dataset: https://huggingface.co/datasets/cuad
+Install deps: pip install datasets sentence-transformers faiss-cpu
+"""
+
 import os
 import json
 import numpy as np
 import faiss
 from pathlib import Path
-from segmenter import Clause
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+# --- CUAD clause type → our ClauseType mapping ---
+
+CUAD_TO_OURS = {
+    "Limitation Of Liability":          "liability",
+    "Liability Cap":                    "liability",
+    "Indemnification":                  "indemnity",
+    "Termination For Convenience":      "termination",
+    "Termination For Cause":            "termination",
+    "Expiration Date":                  "termination",
+    "Non-Disparagement":                "confidentiality",
+    "Confidentiality":                  "confidentiality",
+    "Non-Compete":                      "non_compete",
+    "No-Solicit Of Employees":          "non_compete",
+    "Ip Ownership Assignment":          "ip_ownership",
+    "License Grant":                    "ip_ownership",
+    "Joint Ip Ownership":               "ip_ownership",
+    "Payment Frequency":                "payment",
+    "Price Restrictions":               "payment",
+    "Revenue/Profit Sharing":           "profit_sharing",
+    "Governing Law":                    "governing_law",
+    "Dispute Resolution":               "dispute_resolution",
+    "Arbitration":                      "dispute_resolution",
+    "Force Majeure":                    "force_majeure",
+    "Warranty Duration":                "warranty",
+    "Insurance":                        "warranty",
+    "Amendment":                        "amendment",
+    "Entire Agreements":                "entire_agreement",
+}
+
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 FAISS_INDEX_PATH = os.path.join(PROJECT_ROOT, "vector_store", "faiss_index", "clauses.index")
 METADATA_PATH = os.path.join(PROJECT_ROOT, "vector_store", "faiss_index", "metadata.json")
 
 
-# --- Embedding (lazy loaded) ---
+def load_cuad():
+    """Download CUAD parquet directly — no HuggingFace cache needed."""
+    print("Downloading CUAD dataset...")
+    import pandas as pd
+    url = "https://huggingface.co/datasets/dvgodoy/CUAD_v1_Contract_Understanding_clause_classification/resolve/main/data/train-00000-of-00001.parquet"
+    df = pd.read_parquet(url, engine="pyarrow")
+    print(f"Loaded {len(df)} entries.")
+    return df.to_dict(orient="records")
 
-_embedder = None
 
-def get_embedder():
-    global _embedder
-    if _embedder is None:
-        from sentence_transformers import SentenceTransformer
-        _embedder = SentenceTransformer('all-MiniLM-L6-v2')
-    return _embedder
+CAP_PER_TYPE = 300  # max clauses per clause type
+
+def extract_clauses(ds) -> list[dict]:
+    """Extract clause text + type from CUAD clause classification dataset, capped per type."""
+    clauses = []
+    type_counts = {}
+
+    for entry in ds:
+        label = entry.get("label", "")       # e.g. "Limitation Of Liability"
+        text = entry.get("clause", "").strip()
+
+        if not text or not label:
+            continue
+
+        # Map CUAD label to our clause type
+        matched_type = None
+        for cuad_type, our_type in CUAD_TO_OURS.items():
+            if cuad_type.lower() in label.lower():
+                matched_type = our_type
+                break
+
+        if not matched_type:
+            continue
+
+        # Skip if this type is already at the cap
+        if type_counts.get(matched_type, 0) >= CAP_PER_TYPE:
+            continue
+
+        # Skip very short or very long clauses
+        if len(text) < 20 or len(text) > 800:
+            continue
+
+        clauses.append({
+            "clause_type": matched_type,
+            "text": text,
+            "source": "CUAD"
+        })
+        type_counts[matched_type] = type_counts.get(matched_type, 0) + 1
+
+    print(f"Extracted {len(clauses)} relevant clauses from CUAD (capped at {CAP_PER_TYPE} per type).")
+    return clauses
+
 
 def embed(texts: list[str]) -> np.ndarray:
-    model = get_embedder()
-    return model.encode(texts, convert_to_numpy=True, normalize_embeddings=True)
+    from sentence_transformers import SentenceTransformer
+    print("Loading embedding model...")
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+    print(f"Embedding {len(texts)} clauses...")
+    return model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=True)
 
 
-# --- Index loading ---
+def build_index(clauses: list[dict]):
+    """Embed clauses and save FAISS index to disk."""
+    texts = [c["text"] for c in clauses]
+    embeddings = embed(texts)
 
-def load_index():
-    """Load FAISS index built by build_cuad_index.py. Must be run first."""
-    if not Path(FAISS_INDEX_PATH).exists() or not Path(METADATA_PATH).exists():
-        raise FileNotFoundError(
-            "FAISS index not found. Please run build_cuad_index.py first."
-        )
-    index = faiss.read_index(FAISS_INDEX_PATH)
-    with open(METADATA_PATH, 'r') as f:
-        metadata = json.load(f)
-    return index, metadata
+    dim = embeddings.shape[1]
+    index = faiss.IndexFlatIP(dim)  # cosine similarity (normalized)
+    index.add(embeddings)
 
+    Path(FAISS_INDEX_PATH).parent.mkdir(parents=True, exist_ok=True)
+    faiss.write_index(index, FAISS_INDEX_PATH)
 
-# --- MMR Search ---
+    with open(METADATA_PATH, "w") as f:
+        json.dump(clauses, f, indent=2)
 
-def mmr_search(query_text: str, index, metadata: list, top_k: int = 3, fetch_k: int = 20, lambda_mult: float = 0.5) -> list[dict]:
-    """
-    MMR retrieval — balances similarity to query vs diversity among results.
-    fetch_k    : candidate pool size fetched from FAISS before MMR re-ranking
-    lambda_mult: 0.0 = max diversity, 1.0 = max similarity (0.5 is balanced)
-    """
-    query_vec = embed([query_text])
-
-    # Step 1: fetch candidate pool from FAISS
-    scores, indices = index.search(query_vec, min(fetch_k, index.ntotal))
-
-    candidates = []
-    for score, idx in zip(scores[0], indices[0]):
-        if idx == -1:
-            continue
-        candidates.append({
-            "idx": int(idx),
-            "clause_type": metadata[idx]["clause_type"],
-            "reference_text": metadata[idx]["text"],
-            "similarity": float(score)
-        })
-
-    if not candidates:
-        return []
-
-    # Step 2: get embeddings of all candidates
-    candidate_embeddings = np.array([index.reconstruct(c["idx"]) for c in candidates])
-
-    # Step 3: MMR selection loop
-    selected = []
-    remaining = list(range(len(candidates)))
-
-    while len(selected) < top_k and remaining:
-        best_score = -float("inf")
-        best_pos = None
-
-        for pos in remaining:
-            sim_to_query = candidates[pos]["similarity"]
-
-            if selected:
-                selected_embeddings = candidate_embeddings[[s for s in selected]]
-                redundancy = float(np.max(candidate_embeddings[pos] @ selected_embeddings.T))
-            else:
-                redundancy = 0.0
-
-            mmr_score = lambda_mult * sim_to_query - (1 - lambda_mult) * redundancy
-
-            if mmr_score > best_score:
-                best_score = mmr_score
-                best_pos = pos
-
-        selected.append(best_pos)
-        remaining.remove(best_pos)
-
-    return [candidates[i] for i in selected]
+    print(f"\n✅ Index saved — {index.ntotal} vectors.")
+    print(f"   Index : {FAISS_INDEX_PATH}")
+    print(f"   Meta  : {METADATA_PATH}")
 
 
-# --- Deviation score ---
+def main():
+    ds = load_cuad()
+    clauses = extract_clauses(ds)
 
-def compute_deviation_score(similarity: float) -> float:
-    """Convert similarity (0-1) to deviation score (0-1). Higher = more deviant."""
-    return round(1.0 - similarity, 4)
+    if not clauses:
+        print("No clauses extracted — check CUAD mapping.")
+        return
+
+    # Print summary
+    from collections import Counter
+    counts = Counter(c["clause_type"] for c in clauses)
+    print("\nClause type distribution:")
+    for ctype, count in sorted(counts.items()):
+        print(f"  {ctype:<25} : {count}")
+
+    build_index(clauses)
 
 
-# --- Main entry point ---
-
-def run_rag(clauses: list[Clause]) -> list[Clause]:
-    """Attach deviation_score and top matching reference to each clause."""
-    index, metadata = load_index()
-
-    for clause in clauses:
-        if not clause.text.strip():
-            continue
-
-        results = mmr_search(clause.text, index, metadata, top_k=3, fetch_k=20, lambda_mult=0.5)
-
-        if results:
-            top_match = results[0]
-            clause.deviation_score = compute_deviation_score(top_match["similarity"])
-            clause.top_reference = top_match["reference_text"]
-            clause.reference_similarity = top_match["similarity"]
-        else:
-            clause.deviation_score = 1.0
-            clause.top_reference = None
-            clause.reference_similarity = 0.0
-
-    return clauses
+if __name__ == "__main__":
+    main()
